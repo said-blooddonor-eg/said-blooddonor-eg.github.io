@@ -7,8 +7,19 @@
     if (window.__bdAlarms) return;
     var Cap = window.Capacitor;
     if (!Cap || typeof Cap.isNativePlatform !== 'function' || !Cap.isNativePlatform()) return;
-    var LN = Cap.Plugins && Cap.Plugins.LocalNotifications;
-    var HN = Cap.Plugins && Cap.Plugins.HealthNative;
+    // The page does not bundle @capacitor/core, so talk to the native bridge directly.
+    function nativePlugin(name) {
+        if (Cap.Plugins && Cap.Plugins[name] && typeof Cap.Plugins[name] === 'object' && Object.keys(Cap.Plugins[name]).length) return Cap.Plugins[name];
+        var headers = Cap.PluginHeaders || [];
+        var found = false;
+        for (var i = 0; i < headers.length; i += 1) { if (headers[i].name === name) found = true; }
+        if (!found || typeof Cap.nativePromise !== 'function') return null;
+        return new Proxy({}, { get: function (_t, method) {
+            return function (opts) { return Cap.nativePromise(name, String(method), opts || {}); };
+        } });
+    }
+    var LN = nativePlugin('LocalNotifications');
+    var HN = nativePlugin('HealthNative');
     if (!LN) return;
 
     var MEDS_KEY = 'bd-meds-v1';
