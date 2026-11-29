@@ -1,0 +1,8 @@
+[{
+  "relation": ["delegate_permission/common.handle_all_urls"],
+  "target": {
+    "namespace": "android_app",
+    "package_name": "io.github.said_blooddonor_eg.health",
+    "sha256_cert_fingerprints": ["44:FA:85:0E:28:11:8B:61:68:D8:B1:F8:6E:F5:47:DD:7B:6C:CF:45:E8:0E:22:2D:64:E8:C7:F3:ED:B4:A3:39"]
+  }
+}]
