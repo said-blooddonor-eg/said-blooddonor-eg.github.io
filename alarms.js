@@ -165,27 +165,35 @@
         }).catch(function () { /* ignore */ });
     }
 
+    var prompting = false;
+    // Permission and battery dialogs run outside the sync lock so a dialog never delays saving alarms.
+    var lastPromptSig = '';
+    function prompts(want) {
+        var sig = String(hash31(JSON.stringify(want)));
+        if (prompting || !want.length || sig === lastPromptSig) return;
+        lastPromptSig = sig;
+        prompting = true;
+        ensureNotificationPermission().then(function (ok) { if (ok) return ensureBattery(); })
+            .catch(function () { /* ignore */ })
+            .then(function () { prompting = false; refreshPill(); });
+    }
+
     function run() {
         var want = desired();
         var sig = String(hash31(JSON.stringify(want)));
-        var prev = '';
-        try { prev = window.localStorage.getItem(SIG_KEY) || ''; } catch (e) { /* ignore */ }
         return clearLegacy().then(function () {
             return HN.setAlarms({ alarms: want });
         }).then(function () {
             lastError = '';
             try { window.localStorage.setItem(SIG_KEY, sig); } catch (e) { /* ignore */ }
-            if (want.length && sig !== prev) {
-                return ensureNotificationPermission().then(function (ok) { if (ok) return ensureBattery(); });
-            }
-            if (want.length) return ensureNotificationPermission();
+            return want;
         });
     }
 
     function sync() {
         if (busy) { again = true; return; }
         busy = true;
-        run().catch(function (e) {
+        run().then(function (want) { prompts(want); }).catch(function (e) {
             lastError = String((e && (e.message || e)) || e);
             try { console.error('alarms sync failed', e); } catch (x) { /* ignore */ }
         }).then(function () {
