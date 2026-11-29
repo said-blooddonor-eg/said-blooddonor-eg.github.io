@@ -1,8 +1,8 @@
 // Service worker: keeps the app available offline without serving stale code when the
 // network works. Only same-origin GET requests are handled. Supabase (login, requests,
 // phone numbers) and Open-Meteo are cross-origin: never touched, never cached.
-const CACHE = 'bd-shell-v1';
-const SHELL = ['./index.html', './app.css', './app.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
+const CACHE = 'bd-shell-v2';
+const SHELL = ['./index.html', './app.css', './app.js', './alarms.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
 const NETWORK_WAIT_MS = 4000;
 
 self.addEventListener('install', (event) => {
