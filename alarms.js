@@ -1,15 +1,16 @@
 // Medication alarms for the Android app (Capacitor wrapper).
-// Reads the medicine list the web app saves in localStorage ("bd-meds-v1") and keeps one
-// repeating daily native alarm per medicine and time. In a normal browser or PWA this file
-// does nothing, so the website keeps working as before.
+// Reads the medicine list the web app saves in localStorage ("bd-meds-v1") and hands it to the
+// native app, which keeps one repeating daily alarm per medicine and time (AlarmManager alarm
+// clock, works when the app is closed or offline). In a normal browser or PWA this file does
+// nothing, so the website keeps working as before.
 (function () {
     'use strict';
     if (window.__bdAlarms) return;
     var Cap = window.Capacitor;
     if (!Cap || typeof Cap.isNativePlatform !== 'function' || !Cap.isNativePlatform()) return;
+
     // The page does not bundle @capacitor/core, so talk to the native bridge directly.
     function nativePlugin(name) {
-        if (Cap.Plugins && Cap.Plugins[name] && typeof Cap.Plugins[name] === 'object' && Object.keys(Cap.Plugins[name]).length) return Cap.Plugins[name];
         var headers = Cap.PluginHeaders || [];
         var found = false;
         for (var i = 0; i < headers.length; i += 1) { if (headers[i].name === name) found = true; }
@@ -18,16 +19,17 @@
             return function (opts) { return Cap.nativePromise(name, String(method), opts || {}); };
         } });
     }
-    var LN = nativePlugin('LocalNotifications');
+    var LN = nativePlugin('LocalNotifications'); // used only for the Android 13+ permission prompt
     var HN = nativePlugin('HealthNative');
-    if (!LN) return;
+    if (!HN) return;
 
     var MEDS_KEY = 'bd-meds-v1';
-    var SIG_KEY = 'bd-alarm-sig-v1';
+    var SIG_KEY = 'bd-alarm-sig-v2';
     var ASKED_KEY = 'bd-alarm-asked-v1';
-    var CHANNEL = 'meds-alarm-v1';
+    var BATT_KEY = 'bd-alarm-batt-asked-v1';
+    var MIGR_KEY = 'bd-alarm-legacy-cleared-v1';
 
-    var busy = false, again = false, timer = null;
+    var busy = false, again = false, timer = null, lastError = '';
 
     function readMeds() {
         try {
@@ -44,86 +46,72 @@
         return h === 0 ? 1 : h;
     }
 
-    // The desired alarms: one per medicine and time. id is stable for the same medicine and time.
+    function fmt12(h, m) {
+        var p = h >= 12 ? 'م' : 'ص';
+        var hh = h % 12; if (hh === 0) hh = 12;
+        return hh + ':' + ('0' + m).slice(-2) + ' ' + p;
+    }
+
+    // One alarm per medicine and time. The id is stable for the same medicine and time.
     function desired() {
-        var out = {};
+        var out = [];
         readMeds().forEach(function (m) {
             if (!m || !m.id || !m.name || !Array.isArray(m.times)) return;
             m.times.forEach(function (t) {
                 var match = /^([01]?[0-9]|2[0-3]):([0-5][0-9])$/.exec(String(t));
                 if (!match) return;
-                var hh = ('0' + match[1]).slice(-2), mm = match[2];
-                var id = hash31(m.id + '|' + hh + ':' + mm);
+                var h = parseInt(match[1], 10), mi = parseInt(match[2], 10);
                 var dose = m.dose ? ' (' + m.dose + ')' : '';
-                var body = 'خد ' + m.name + dose + ' - الساعة ' + hh + ':' + mm;
-                out[id] = {
-                    id: id,
+                out.push({
+                    id: hash31(m.id + '|' + h + ':' + mi),
                     title: 'ميعاد الدواء',
-                    body: body,
-                    hour: parseInt(hh, 10),
-                    minute: parseInt(mm, 10),
-                    sig: hash31(body + '|' + hh + mm)
-                };
+                    body: 'خد ' + m.name + dose + ' - الساعة ' + fmt12(h, mi),
+                    hour: h,
+                    minute: mi
+                });
             });
         });
         return out;
     }
 
-    function loadSigs() {
-        try { return JSON.parse(window.localStorage.getItem(SIG_KEY) || '{}') || {}; } catch (e) { return {}; }
+    // ---- Arabic dialogs ----
+    function overlay(build) {
+        var wrap = document.createElement('div');
+        wrap.setAttribute('dir', 'rtl');
+        wrap.style.cssText = 'position:fixed;left:0;right:0;top:0;bottom:0;z-index:2147483647;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:20px;font-family:inherit';
+        var box = document.createElement('div');
+        box.style.cssText = 'background:#fff;color:#222;border-radius:16px;max-width:440px;width:100%;max-height:90vh;overflow:auto;padding:20px;line-height:1.7;box-shadow:0 8px 32px rgba(0,0,0,.35)';
+        wrap.appendChild(box);
+        function close() { if (wrap.parentNode) wrap.parentNode.removeChild(wrap); }
+        build(box, close);
+        (document.body || document.documentElement).appendChild(wrap);
     }
-    function saveSigs(s) { try { window.localStorage.setItem(SIG_KEY, JSON.stringify(s)); } catch (e) { /* ignore */ } }
-
-    // ---- Arabic explanation dialogs ----
+    function el(tag, css, text) {
+        var e = document.createElement(tag);
+        if (css) e.style.cssText = css;
+        if (text != null) e.textContent = text;
+        return e;
+    }
+    function btn(label, primary, onclick) {
+        var b = el('button', (primary ? 'background:#b3172a;color:#fff;' : 'background:#eee;color:#333;') + 'border:0;border-radius:10px;padding:11px 16px;font-size:15px;font-weight:700;margin:4px 0 0 8px', label);
+        b.type = 'button';
+        b.onclick = onclick;
+        return b;
+    }
     function ask(title, text, okLabel, cancelLabel) {
         return new Promise(function (resolve) {
-            var wrap = document.createElement('div');
-            wrap.setAttribute('dir', 'rtl');
-            wrap.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:24px;font-family:inherit';
-            var box = document.createElement('div');
-            box.style.cssText = 'background:#fff;color:#222;border-radius:16px;max-width:420px;width:100%;padding:20px;line-height:1.7;box-shadow:0 8px 32px rgba(0,0,0,.35)';
-            var h = document.createElement('div');
-            h.style.cssText = 'font-weight:700;font-size:18px;margin-bottom:8px;color:#b3172a';
-            h.textContent = title;
-            var p = document.createElement('div');
-            p.style.cssText = 'font-size:16px;margin-bottom:16px';
-            p.textContent = text;
-            var row = document.createElement('div');
-            row.style.cssText = 'display:flex;gap:10px;justify-content:flex-start';
-            function done(v) { if (wrap.parentNode) wrap.parentNode.removeChild(wrap); resolve(v); }
-            var ok = document.createElement('button');
-            ok.type = 'button';
-            ok.textContent = okLabel;
-            ok.style.cssText = 'background:#b3172a;color:#fff;border:0;border-radius:10px;padding:12px 18px;font-size:16px;font-weight:700';
-            ok.onclick = function () { done(true); };
-            var no = document.createElement('button');
-            no.type = 'button';
-            no.textContent = cancelLabel;
-            no.style.cssText = 'background:#eee;color:#333;border:0;border-radius:10px;padding:12px 18px;font-size:16px';
-            no.onclick = function () { done(false); };
-            row.appendChild(ok); row.appendChild(no);
-            box.appendChild(h); box.appendChild(p); box.appendChild(row);
-            wrap.appendChild(box);
-            (document.body || document.documentElement).appendChild(wrap);
+            overlay(function (box, close) {
+                box.appendChild(el('div', 'font-weight:700;font-size:18px;margin-bottom:8px;color:#b3172a', title));
+                box.appendChild(el('div', 'font-size:16px;margin-bottom:14px', text));
+                box.appendChild(btn(okLabel, true, function () { close(); resolve(true); }));
+                box.appendChild(btn(cancelLabel, false, function () { close(); resolve(false); }));
+            });
         });
     }
 
-    function ensureChannel() {
-        return LN.createChannel({
-            id: CHANNEL,
-            name: 'مواعيد الأدوية',
-            description: 'تنبيهات مواعيد الأدوية اللي سجلتها',
-            importance: 5,
-            visibility: 1,
-            sound: 'med_alarm.wav',
-            vibration: true,
-            lights: true,
-            lightColor: '#B3172A'
-        }).catch(function () { /* channel may already exist */ });
-    }
-
-    // Ask for notification permission (Android 13+) with an Arabic explanation first.
+    // Notification permission (Android 13+), with an Arabic explanation first.
     function ensureNotificationPermission() {
+        if (!LN) return Promise.resolve(true);
         return LN.checkPermissions().then(function (st) {
             if (st.display === 'granted') return true;
             var asked = false;
@@ -132,7 +120,7 @@
                 return ask('التنبيهات مقفولة',
                     'علشان التطبيق ينبهك بمواعيد الدواء لازم تسمح بالإشعارات. افتح إعدادات الإشعارات واختار "السماح".',
                     'افتح الإعدادات', 'مش دلوقتي').then(function (go) {
-                    if (go && HN && HN.openNotificationSettings) HN.openNotificationSettings();
+                    if (go) HN.openNotificationSettings();
                     return false;
                 });
             }
@@ -143,73 +131,54 @@
                 try { window.localStorage.setItem(ASKED_KEY, '1'); } catch (e) { /* ignore */ }
                 return LN.requestPermissions().then(function (r) { return r.display === 'granted'; });
             });
-        });
-    }
-
-    // Exact alarms (Android 12+): without them the alarm can be late by several minutes.
-    function ensureExactAlarm() {
-        if (!LN.checkExactNotificationSetting) return Promise.resolve(true);
-        return LN.checkExactNotificationSetting().then(function (st) {
-            if (st.exact_alarm === 'granted') return true;
-            return ask('منبّه بالدقيقة',
-                'علشان التنبيه يرن في الميعاد بالظبط بدل ما يتأخر، لازم تسمح للتطبيق بـ "المنبهات والتذكيرات". هتفتحلك شاشة الإعدادات، فعّل الخيار وارجع للتطبيق.',
-                'افتح الإعدادات', 'مش دلوقتي').then(function (go) {
-                if (go) return LN.changeExactNotificationSetting().then(function () { return false; });
-                return false;
-            });
         }).catch(function () { return true; });
     }
 
-    function schedule(items) {
-        if (!items.length) return Promise.resolve();
-        return LN.schedule({
-            notifications: items.map(function (a) {
-                return {
-                    id: a.id,
-                    title: a.title,
-                    body: a.body,
-                    channelId: CHANNEL,
-                    sound: 'med_alarm.wav',
-                    schedule: { on: { hour: a.hour, minute: a.minute }, allowWhileIdle: true },
-                    extra: { kind: 'med' }
-                };
-            })
-        });
+    var BATTERY_HELP = 'في موبايلات سامسونج: الإعدادات > التطبيقات > تطبيق الصحة > البطارية > اختار "غير مقيّد" (Unrestricted)، وبعدين الإعدادات > البطارية > حدود الاستخدام في الخلفية، وشيل التطبيق من "التطبيقات النائمة" و"التطبيقات الخاملة".';
+
+    function ensureBattery() {
+        return HN.getStatus().then(function (st) {
+            if (st.batteryUnrestricted) return;
+            var asked = false;
+            try { asked = window.localStorage.getItem(BATT_KEY) === '1'; } catch (e) { /* ignore */ }
+            if (asked) return;
+            try { window.localStorage.setItem(BATT_KEY, '1'); } catch (e) { /* ignore */ }
+            return ask('خلي التنبيه يرن في ميعاده',
+                'بعض الموبايلات (خصوصا سامسونج) بتنيّم التطبيقات وتأخر التنبيه. اسمح للتطبيق يشتغل في الخلفية من غير قيود.',
+                'السماح', 'مش دلوقتي').then(function (go) {
+                if (go) HN.requestIgnoreBattery();
+            });
+        }).catch(function () { /* ignore */ });
+    }
+
+    // ---- sync ----
+    function clearLegacy() {
+        // v1.1.0 used the notification plugin's own schedule. Remove any alarms it left behind.
+        var done = false;
+        try { done = window.localStorage.getItem(MIGR_KEY) === '1'; } catch (e) { /* ignore */ }
+        if (done || !LN) return Promise.resolve();
+        return LN.getPending().then(function (res) {
+            var list = ((res && res.notifications) || []).map(function (n) { return { id: parseInt(n.id, 10) }; });
+            return list.length ? LN.cancel({ notifications: list }) : null;
+        }).then(function () {
+            try { window.localStorage.setItem(MIGR_KEY, '1'); } catch (e) { /* ignore */ }
+        }).catch(function () { /* ignore */ });
     }
 
     function run() {
         var want = desired();
-        var ids = Object.keys(want);
-        var sigs = loadSigs();
-        return LN.getPending().then(function (res) {
-            var pending = {};
-            ((res && res.notifications) || []).forEach(function (n) { pending[String(n.id)] = true; });
-            var cancel = [];
-            Object.keys(pending).forEach(function (id) {
-                if (!want[id] || sigs[id] !== want[id].sig) cancel.push({ id: parseInt(id, 10) });
-            });
-            var add = ids.filter(function (id) { return !pending[id] || sigs[id] !== want[id].sig; }).map(function (id) { return want[id]; });
-            if (!cancel.length && !add.length) return;
-
-            var chain = Promise.resolve(true);
-            if (add.length) {
-                chain = ensureNotificationPermission().then(function (ok) {
-                    if (!ok) return false;
-                    return ensureChannel().then(ensureExactAlarm).then(function () { return true; });
-                });
+        var sig = String(hash31(JSON.stringify(want)));
+        var prev = '';
+        try { prev = window.localStorage.getItem(SIG_KEY) || ''; } catch (e) { /* ignore */ }
+        return clearLegacy().then(function () {
+            return HN.setAlarms({ alarms: want });
+        }).then(function () {
+            lastError = '';
+            try { window.localStorage.setItem(SIG_KEY, sig); } catch (e) { /* ignore */ }
+            if (want.length && sig !== prev) {
+                return ensureNotificationPermission().then(function (ok) { if (ok) return ensureBattery(); });
             }
-            return chain.then(function (ok) {
-                var c = cancel.length ? LN.cancel({ notifications: cancel }) : Promise.resolve();
-                return c.then(function () {
-                    var ns = {};
-                    ids.forEach(function (id) { if (pending[id] && sigs[id] === want[id].sig) ns[id] = want[id].sig; });
-                    if (!ok) { saveSigs(ns); return; }
-                    return schedule(add).then(function () {
-                        add.forEach(function (a) { ns[a.id] = a.sig; });
-                        saveSigs(ns);
-                    });
-                });
-            });
+            if (want.length) return ensureNotificationPermission();
         });
     }
 
@@ -217,13 +186,14 @@
         if (busy) { again = true; return; }
         busy = true;
         run().catch(function (e) {
+            lastError = String((e && (e.message || e)) || e);
             try { console.error('alarms sync failed', e); } catch (x) { /* ignore */ }
         }).then(function () {
             busy = false;
+            refreshPill();
             if (again) { again = false; sync(); }
         });
     }
-
     function syncSoon() {
         if (timer) clearTimeout(timer);
         timer = setTimeout(sync, 400);
@@ -246,28 +216,84 @@
         proto.__bdPatched = true;
     }
 
-    document.addEventListener('visibilitychange', function () { if (!document.hidden) syncSoon(); });
-    window.addEventListener('focus', syncSoon);
+    // ---- status pill and sheet (only on the medications page) ----
+    var pill = null, pillTimer = null;
+    function onMedsPage() { return /^#\/meds/.test(window.location.hash || ''); }
+
+    function whenText(ms) {
+        var d = new Date(ms), now = new Date();
+        var day = d.toDateString() === now.toDateString() ? 'النهاردة' : 'بكرة';
+        return day + ' ' + fmt12(d.getHours(), d.getMinutes());
+    }
+
+    function refreshPill() {
+        if (!document.body) return;
+        if (!onMedsPage()) { if (pill && pill.parentNode) pill.parentNode.removeChild(pill); pill = null; return; }
+        HN.getStatus().then(function (st) {
+            var warn = !st.notificationsEnabled || !st.channelEnabled || !!lastError;
+            var text;
+            if (!st.count) text = '🔔 مفيش تنبيهات مفعّلة';
+            else text = '🔔 ' + st.count + ' تنبيه شغال · الجاي ' + whenText(st.nextAt);
+            if (warn) text = '⚠️ ' + text;
+            if (!pill) {
+                pill = el('button', 'position:fixed;left:12px;bottom:12px;z-index:2147483000;border:0;border-radius:22px;padding:10px 14px;font-size:14px;font-weight:700;box-shadow:0 2px 10px rgba(0,0,0,.3);font-family:inherit');
+                pill.type = 'button';
+                pill.setAttribute('dir', 'rtl');
+                pill.onclick = openSheet;
+                document.body.appendChild(pill);
+            }
+            pill.style.background = warn ? '#fff3cd' : '#e7f6ec';
+            pill.style.color = warn ? '#7a5b00' : '#14532d';
+            pill.textContent = text;
+        }).catch(function () { /* ignore */ });
+    }
+
+    function row(label, value, ok) {
+        var r = el('div', 'display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid #eee;font-size:15px');
+        r.appendChild(el('span', '', label));
+        r.appendChild(el('span', 'font-weight:700;color:' + (ok ? '#14532d' : '#b3172a'), value));
+        return r;
+    }
+
+    function openSheet() {
+        HN.getStatus().then(function (st) {
+            overlay(function (box, close) {
+                box.appendChild(el('div', 'font-weight:700;font-size:18px;margin-bottom:8px;color:#b3172a', 'حالة تنبيهات الأدوية'));
+                box.appendChild(row('تنبيهات مفعّلة', String(st.count), st.count > 0));
+                box.appendChild(row('التنبيه الجاي', st.count ? whenText(st.nextAt) : '-', st.count > 0));
+                box.appendChild(row('إذن الإشعارات', st.notificationsEnabled ? 'شغال' : 'مقفول', st.notificationsEnabled));
+                box.appendChild(row('قناة الصوت', st.channelEnabled ? 'شغالة' : 'مقفولة', st.channelEnabled));
+                box.appendChild(row('البطارية في الخلفية', st.batteryUnrestricted ? 'غير مقيّد' : 'ممكن تتأخر', st.batteryUnrestricted));
+                box.appendChild(row('آخر تنبيه رن', st.lastAt ? (new Date(st.lastAt).toLocaleString('ar-EG') + ' (' + st.lastResult + ')') : 'لسه ولا مرة', !!st.lastAt));
+                if (lastError) box.appendChild(row('خطأ', lastError, false));
+                box.appendChild(el('div', 'font-size:13px;color:#555;margin:10px 0', BATTERY_HELP));
+                var actions = el('div', 'margin-top:6px');
+                actions.appendChild(btn('جرّب تنبيه بعد 10 ثواني', true, function () {
+                    ensureNotificationPermission().then(function (ok) {
+                        if (!ok) return;
+                        return HN.test({ seconds: 10 }).then(function () { close(); });
+                    });
+                }));
+                if (!st.notificationsEnabled || !st.channelEnabled) actions.appendChild(btn('إعدادات الإشعارات', false, function () { HN.openNotificationSettings(); }));
+                if (!st.batteryUnrestricted) actions.appendChild(btn('السماح بالخلفية', false, function () { HN.requestIgnoreBattery(); }));
+                actions.appendChild(btn('إعدادات التطبيق', false, function () { HN.openAppSettings(); }));
+                actions.appendChild(btn('إغلاق', false, close));
+                box.appendChild(actions);
+            });
+        });
+    }
+
+    window.addEventListener('hashchange', function () { refreshPill(); });
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) { syncSoon(); refreshPill(); } });
+    window.addEventListener('focus', function () { syncSoon(); refreshPill(); });
+    pillTimer = setInterval(function () { if (!document.hidden) refreshPill(); }, 20000);
 
     window.__bdAlarms = {
         sync: sync,
-        // Shows a test notification in 5 seconds.
-        test: function () {
-            return ensureNotificationPermission().then(function (ok) {
-                if (!ok) return;
-                return ensureChannel().then(function () {
-                    return LN.schedule({ notifications: [{
-                        id: 2000000001,
-                        title: 'ميعاد الدواء',
-                        body: 'ده تنبيه تجريبي',
-                        channelId: CHANNEL,
-                        sound: 'med_alarm.wav',
-                        schedule: { at: new Date(Date.now() + 5000), allowWhileIdle: true }
-                    }] });
-                });
-            });
-        },
-        desired: desired
+        test: function () { return HN.test({ seconds: 10 }); },
+        status: function () { return HN.getStatus(); },
+        desired: desired,
+        fmt12: fmt12
     };
     syncSoon();
 })();
